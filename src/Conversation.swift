@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import AVFoundation
+import AudioToolbox
 #if os(iOS)
 import UIKit
 #endif
@@ -18,6 +19,7 @@ public final class Conversation: @unchecked Sendable {
 	private var task: Task<Void, Error>!
 	private let audioEngine = AVAudioEngine()
 	private let playerNode = AVAudioPlayerNode()
+  private var audioUnit: AudioUnit?
 	private let queuedSamples = UnsafeMutableArray<String>()
 	private let apiConverter = UnsafeInteriorMutable<AVAudioConverter>()
 	private let userConverter = UnsafeInteriorMutable<AVAudioConverter>()
@@ -218,6 +220,38 @@ public extension Conversation {
 		                             options: [.defaultToSpeaker, .allowBluetooth])
 		try audioSession.setPreferredSampleRate(48_000)   // optional but typical
 		try audioSession.setActive(true)
+    
+    var componentDesc = AudioComponentDescription(
+      componentType: kAudioUnitType_Output,
+      componentSubType: kAudioUnitSubType_VoiceProcessingIO,
+      componentManufacturer: kAudioUnitManufacturer_Apple,
+      componentFlags: 0,
+      componentFlagsMask: 0
+    )
+    
+    guard let component = AudioComponentFindNext(nil, &componentDesc) else {
+      throw AudioError.componentNotFound
+    }
+    
+    try AudioComponentInstanceNew(component, &audioUnit).checkError()
+    
+    // Enable input (microphone)
+    var enableInput: UInt32 = 1
+    try AudioUnitSetProperty(audioUnit!,
+                             kAudioOutputUnitProperty_EnableIO,
+                             kAudioUnitScope_Input,
+                             1, // input bus
+                             &enableInput,
+                             UInt32(MemoryLayout<UInt32>.size)).checkError()
+    
+    // Enable output (speaker)
+    var enableOutput: UInt32 = 1
+    try AudioUnitSetProperty(audioUnit!,
+                             kAudioOutputUnitProperty_EnableIO,
+                             kAudioUnitScope_Output,
+                             0, // output bus
+                             &enableOutput,
+                             UInt32(MemoryLayout<UInt32>.size)).checkError()
 #endif
 
 		// 2️⃣ Now the format has a real sample-rate
@@ -230,6 +264,8 @@ public extension Conversation {
 		audioEngine.attach(playerNode)
 		// letting the engine pick a format avoids future mismatches
 		audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: nil)
+    
+    FINISH COMPARING THIS TO THE EXAMPLE AT https://github.com/fuwei007/AIChatBotiOSSDK/blob/main/Example/AIChatBotiOSSDK/Model-WebSocket/RecordAudio/RecordAudioManager.swift TO TRY AND GET ECHO TO GO AWAY
 
 		audioEngine.prepare()
 		do {
@@ -516,4 +552,57 @@ extension Conversation {
 			self?._keepIsPlayingPropertyUpdated()
 		}
 	}
+}
+
+enum AudioError: Error {
+  case componentNotFound
+  case audioUnitCreationFailed(OSStatus)
+  case audioUnitPropertySetFailed(OSStatus)
+  case audioUnitInitializationFailed(OSStatus)
+  case audioSessionError(Error)
+  case invalidAudioFormat
+  case bufferAllocationFailed
+  case audioUnitStartFailed(OSStatus)
+  case audioUnitStopFailed(OSStatus)
+  
+  var localizedDescription: String {
+    switch self {
+    case .componentNotFound:
+      return "Audio component not found"
+    case .audioUnitCreationFailed(let status):
+      return "Failed to create audio unit: \(fourCharCode(status))"
+    case .audioUnitPropertySetFailed(let status):
+      return "Failed to set audio unit property: \(fourCharCode(status))"
+    case .audioUnitInitializationFailed(let status):
+      return "Failed to initialize audio unit: \(fourCharCode(status))"
+    case .audioSessionError(let error):
+      return "Audio session error: \(error.localizedDescription)"
+    case .invalidAudioFormat:
+      return "Invalid audio format"
+    case .bufferAllocationFailed:
+      return "Failed to allocate audio buffer"
+    case .audioUnitStartFailed(let status):
+      return "Failed to start audio unit: \(fourCharCode(status))"
+    case .audioUnitStopFailed(let status):
+      return "Failed to stop audio unit: \(fourCharCode(status))"
+    }
+  }
+  
+  private func fourCharCode(_ code: OSStatus) -> String {
+    let chars = [
+      UInt8((code >> 24) & 0xFF),
+      UInt8((code >> 16) & 0xFF),
+      UInt8((code >> 8) & 0xFF),
+      UInt8(code & 0xFF)
+    ]
+    return String(bytes: chars, encoding: .ascii) ?? "\(code)"
+  }
+}
+
+extension OSStatus {
+  func checkError() throws {
+    guard self == noErr else {
+      throw AudioError.audioUnitCreationFailed(self)
+    }
+  }
 }
