@@ -2,7 +2,11 @@
   "permissions": {
     "allow": [
       "Bash(swift --version)",
-      "Bash(swift build)"
+      "Bash(swift build)",
+      "Bash(xcodebuild:*)",
+      "Bash(swift package:*)",
+      "Bash(xcrun:*)",
+      "Bash(swift build:*)"
     ],
     "deny": [],
     "ask": []
