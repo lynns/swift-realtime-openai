@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import AVFoundation
+import AudioToolbox
 #if os(iOS)
 import UIKit
 #endif
@@ -95,10 +96,17 @@ public final class Conversation: @unchecked Sendable {
 	private var task: Task<Void, Error>!
 	private let audioEngine = AVAudioEngine()
 	private let playerNode = AVAudioPlayerNode()
+  private var audioUnit: AudioUnit?
+	private var audioUnitRunning = false
 	private let queuedSamples = UnsafeMutableArray<String>()
 	private let apiConverter = UnsafeInteriorMutable<AVAudioConverter>()
 	private let userConverter = UnsafeInteriorMutable<AVAudioConverter>()
 	private let desiredFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000, channels: 1, interleaved: false)!
+	// Playback queue for AudioUnit output callback
+	private var playbackQueue: [(buffer: AVAudioPCMBuffer, itemId: String)] = []
+	private let playbackQueueLock = NSLock()
+	private var currentPlaybackBuffer: AVAudioPCMBuffer?
+	private var currentPlaybackPosition: Int = 0
 
 	/// A stream of errors that occur during the conversation.
 	public let errors: AsyncStream<ServerError>
@@ -180,8 +188,8 @@ public final class Conversation: @unchecked Sendable {
 		task.cancel()
 		errorStream.finish()
 
-		Task { [playerNode, audioEngine] in
-			Self.cleanUpAudio(playerNode: playerNode, audioEngine: audioEngine)
+		Task { [playerNode, audioEngine, audioUnit, audioUnitRunning] in
+			Self.cleanUpAudio(playerNode: playerNode, audioEngine: audioEngine, audioUnit: audioUnit, audioUnitRunning: audioUnitRunning)
 		}
 	}
 
@@ -271,14 +279,20 @@ public extension Conversation {
 	/// > Warning: Make sure to handle the case where the user denies microphone access.
 	@MainActor func startListening() throws {
 		guard !isListening else { return }
-    
+
 		if !handlingVoice { try startHandlingVoice() }
 
+#if os(iOS)
+		// On iOS, audio is captured via AudioUnit render callback set up in startHandlingVoice
+		// No additional action needed here
+#else
+		// On non-iOS platforms, use AVAudioEngine tap
 		Task.detached { [audioEngine] in
 			audioEngine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: audioEngine.inputNode.outputFormat(forBus: 0)) { [weak self] buffer, _ in
 				self?.processAudioBufferFromUser(buffer: buffer)
 			}
 		}
+#endif
 
 		isListening = true
 	}
@@ -288,25 +302,21 @@ public extension Conversation {
 	@MainActor func stopListening() {
 		guard isListening else { return }
 
+#if !os(iOS)
 		audioEngine.inputNode.removeTap(onBus: 0)
+#endif
 		isListening = false
 	}
 
 	/// Handle the playback of audio responses from the model.
 	@MainActor func startHandlingVoice() throws {
 		guard !handlingVoice else { return }
-    
-#if os(iOS)
-		// 1️⃣ Configure and activate the session first
-		let audioSession = AVAudioSession.sharedInstance()
-		try audioSession.setCategory(.playAndRecord,
-		                             mode: .voiceChat,
-		                             options: [.defaultToSpeaker, .allowBluetooth])
-		try audioSession.setPreferredSampleRate(48_000)   // optional but typical
-		try audioSession.setActive(true)
-#endif
 
-		// 2️⃣ Now the format has a real sample-rate
+#if os(iOS)
+		try setupAudioUnitForEchoCancellation()
+		handlingVoice = true
+#else
+		// On non-iOS platforms, use AVAudioEngine
 		let hwFormat = audioEngine.inputNode.outputFormat(forBus: 0)
 		guard let converter = AVAudioConverter(from: hwFormat, to: desiredFormat) else {
 			throw ConversationError.converterInitializationFailed
@@ -314,24 +324,140 @@ public extension Conversation {
 		userConverter.set(converter)
 
 		audioEngine.attach(playerNode)
-		// letting the engine pick a format avoids future mismatches
 		audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: nil)
 
 		audioEngine.prepare()
 		do {
 			try audioEngine.start()
-
 			handlingVoice = true
-			
 		} catch {
 			print("Failed to enable audio engine: \(error)")
-
 			audioEngine.disconnectNodeInput(playerNode)
 			audioEngine.disconnectNodeOutput(playerNode)
-
 			throw error
 		}
+#endif
 	}
+
+#if os(iOS)
+	private func setupAudioUnitForEchoCancellation() throws {
+		// Configure audio session
+		let audioSession = AVAudioSession.sharedInstance()
+		try audioSession.setCategory(.playAndRecord,
+		                             mode: .voiceChat,
+		                             options: [.defaultToSpeaker, .allowBluetooth])
+		try audioSession.setActive(true)
+
+		// Create VoiceProcessingIO AudioUnit
+		var componentDesc = AudioComponentDescription(
+			componentType: kAudioUnitType_Output,
+			componentSubType: kAudioUnitSubType_VoiceProcessingIO,
+			componentManufacturer: kAudioUnitManufacturer_Apple,
+			componentFlags: 0,
+			componentFlagsMask: 0
+		)
+
+		guard let component = AudioComponentFindNext(nil, &componentDesc) else {
+			throw AudioError.componentNotFound
+		}
+
+		try AudioComponentInstanceNew(component, &audioUnit).checkError()
+
+		// Enable input (microphone) on bus 1
+		var enableInput: UInt32 = 1
+		try AudioUnitSetProperty(audioUnit!,
+		                         kAudioOutputUnitProperty_EnableIO,
+		                         kAudioUnitScope_Input,
+		                         1, // input bus
+		                         &enableInput,
+		                         UInt32(MemoryLayout<UInt32>.size)).checkError()
+
+		// Enable output (speaker) on bus 0
+		var enableOutput: UInt32 = 1
+		try AudioUnitSetProperty(audioUnit!,
+		                         kAudioOutputUnitProperty_EnableIO,
+		                         kAudioUnitScope_Output,
+		                         0, // output bus
+		                         &enableOutput,
+		                         UInt32(MemoryLayout<UInt32>.size)).checkError()
+
+		// Set up audio format (24kHz, 16-bit, mono)
+		var audioFormat = AudioStreamBasicDescription(
+			mSampleRate: 24000,
+			mFormatID: kAudioFormatLinearPCM,
+			mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+			mBytesPerPacket: 2,
+			mFramesPerPacket: 1,
+			mBytesPerFrame: 2,
+			mChannelsPerFrame: 1,
+			mBitsPerChannel: 16,
+			mReserved: 0
+		)
+
+		// Set format for input bus (output scope)
+		try AudioUnitSetProperty(audioUnit!,
+		                         kAudioUnitProperty_StreamFormat,
+		                         kAudioUnitScope_Output,
+		                         1, // input bus
+		                         &audioFormat,
+		                         UInt32(MemoryLayout<AudioStreamBasicDescription>.size)).checkError()
+
+		// Set format for output bus (input scope)
+		try AudioUnitSetProperty(audioUnit!,
+		                         kAudioUnitProperty_StreamFormat,
+		                         kAudioUnitScope_Input,
+		                         0, // output bus
+		                         &audioFormat,
+		                         UInt32(MemoryLayout<AudioStreamBasicDescription>.size)).checkError()
+
+		// Set up input callback
+		var inputCallbackStruct = AURenderCallbackStruct(
+			inputProc: { (inRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData) -> OSStatus in
+				let refCon = inRefCon
+				let conversation = Unmanaged<Conversation>.fromOpaque(refCon).takeUnretainedValue()
+				return conversation.handleAudioInput(ioActionFlags: ioActionFlags,
+				                                     inTimeStamp: inTimeStamp,
+				                                     inBusNumber: inBusNumber,
+				                                     inNumberFrames: inNumberFrames)
+			},
+			inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+		)
+
+		try AudioUnitSetProperty(audioUnit!,
+		                         kAudioOutputUnitProperty_SetInputCallback,
+		                         kAudioUnitScope_Global,
+		                         1, // input bus
+		                         &inputCallbackStruct,
+		                         UInt32(MemoryLayout<AURenderCallbackStruct>.size)).checkError()
+
+		// Set up output callback
+		var outputCallbackStruct = AURenderCallbackStruct(
+			inputProc: { (inRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData) -> OSStatus in
+				let refCon = inRefCon
+				let conversation = Unmanaged<Conversation>.fromOpaque(refCon).takeUnretainedValue()
+				return conversation.handleAudioOutput(ioActionFlags: ioActionFlags,
+				                                      inTimeStamp: inTimeStamp,
+				                                      inBusNumber: inBusNumber,
+				                                      inNumberFrames: inNumberFrames,
+				                                      ioData: ioData)
+			},
+			inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+		)
+
+		try AudioUnitSetProperty(audioUnit!,
+		                         kAudioUnitProperty_SetRenderCallback,
+		                         kAudioUnitScope_Input,
+		                         0, // output bus
+		                         &outputCallbackStruct,
+		                         UInt32(MemoryLayout<AURenderCallbackStruct>.size)).checkError()
+
+		// Initialize and start the AudioUnit
+		try AudioUnitInitialize(audioUnit!).checkError()
+		try AudioOutputUnitStart(audioUnit!).checkError()
+
+		audioUnitRunning = true
+	}
+#endif
 
 	/// Interrupt the model's response if it's currently playing.
 	/// This lets the model know that the user didn't hear the full response.
@@ -339,23 +465,44 @@ public extension Conversation {
 		guard !isInterrupting else { return }
 		isInterrupting = true
 
-		if isPlaying,
-		   let nodeTime = playerNode.lastRenderTime,
-		   let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
-		   let itemID = queuedSamples.first
-		{
-			let audioTimeInMiliseconds = Int((Double(playerTime.sampleTime) / playerTime.sampleRate) * 1000)
-
+#if os(iOS)
+		// On iOS with AudioUnit, clear the playback queue
+		playbackQueueLock.lock()
+		if let itemID = playbackQueue.first?.itemId, isPlaying {
+			// Estimate playback position
+			let audioTimeInMilliseconds = Int((Double(currentPlaybackPosition) / 24000.0) * 1000)
 			Task { [client] in
 				do {
-					try await client.send(event: .truncateConversationItem(forItem: itemID, atAudioMs: audioTimeInMiliseconds))
+					try await client.send(event: .truncateConversationItem(forItem: itemID, atAudioMs: audioTimeInMilliseconds))
 				} catch {
 					print("Failed to send automatic truncation event: \(error)")
 				}
 			}
 		}
+		playbackQueue.removeAll()
+		currentPlaybackBuffer = nil
+		currentPlaybackPosition = 0
+		playbackQueueLock.unlock()
+#else
+		// On non-iOS platforms, use AVAudioPlayerNode
+		if isPlaying,
+		   let nodeTime = playerNode.lastRenderTime,
+		   let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
+		   let itemID = queuedSamples.first
+		{
+			let audioTimeInMilliseconds = Int((Double(playerTime.sampleTime) / playerTime.sampleRate) * 1000)
 
+			Task { [client] in
+				do {
+					try await client.send(event: .truncateConversationItem(forItem: itemID, atAudioMs: audioTimeInMilliseconds))
+				} catch {
+					print("Failed to send automatic truncation event: \(error)")
+				}
+			}
+		}
 		playerNode.stop()
+#endif
+
 		queuedSamples.clear()
 		isInterrupting = false
 	}
@@ -363,15 +510,26 @@ public extension Conversation {
 	@MainActor func stopHandlingVoice() {
 		guard handlingVoice else { return }
 
-		Self.cleanUpAudio(playerNode: playerNode, audioEngine: audioEngine)
+		Self.cleanUpAudio(playerNode: playerNode, audioEngine: audioEngine, audioUnit: audioUnit, audioUnitRunning: audioUnitRunning)
 
 		isListening = false
 		handlingVoice = false
+		audioUnitRunning = false
 	}
 
 	/// Stop playing audio responses from the model and listening to the user's microphone.
-	static func cleanUpAudio(playerNode: AVAudioPlayerNode, audioEngine: AVAudioEngine) {
-		// If attachedNodes does not contain the playerNode then `startHandlingVoice` was never called
+	static func cleanUpAudio(playerNode: AVAudioPlayerNode, audioEngine: AVAudioEngine, audioUnit: AudioUnit?, audioUnitRunning: Bool) {
+#if os(iOS)
+		// Stop AudioUnit if running
+		if audioUnitRunning, let audioUnit = audioUnit {
+			AudioOutputUnitStop(audioUnit)
+			AudioUnitUninitialize(audioUnit)
+			AudioComponentInstanceDispose(audioUnit)
+		}
+
+		try? AVAudioSession.sharedInstance().setActive(false)
+#else
+		// Clean up AVAudioEngine on non-iOS platforms
 		guard audioEngine.attachedNodes.contains(playerNode) else { return }
 
 		audioEngine.inputNode.removeTap(onBus: 0)
@@ -379,14 +537,13 @@ public extension Conversation {
 		audioEngine.disconnectNodeInput(playerNode)
 		audioEngine.disconnectNodeOutput(playerNode)
 
-		#if os(iOS)
-		try? AVAudioSession.sharedInstance().setActive(false)
-		#elseif os(macOS)
+		#if os(macOS)
 		if audioEngine.isRunning {
 			audioEngine.stop()
 			audioEngine.reset()
 		}
 		#endif
+#endif
 	}
 }
 
@@ -563,6 +720,14 @@ private extension Conversation {
 			return
 		}
 
+#if os(iOS)
+		// On iOS, add buffer to playback queue for AudioUnit output callback
+		playbackQueueLock.lock()
+		playbackQueue.append((buffer: buffer, itemId: event.itemId))
+		queuedSamples.push(event.itemId)
+		playbackQueueLock.unlock()
+#else
+		// On non-iOS platforms, use AVAudioPlayerNode
 		guard let converter = apiConverter.lazy({ AVAudioConverter(from: buffer.format, to: playerNode.outputFormat(forBus: 0)) }) else {
 			print("Failed to create audio converter.")
 			return
@@ -589,7 +754,114 @@ private extension Conversation {
 		}
 
 		playerNode.play()
+#endif
 	}
+
+#if os(iOS)
+	// Handle audio input from microphone (with echo cancellation)
+	private func handleAudioInput(ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+	                               inTimeStamp: UnsafePointer<AudioTimeStamp>,
+	                               inBusNumber: UInt32,
+	                               inNumberFrames: UInt32) -> OSStatus {
+		guard let audioUnit = audioUnit else { return noErr }
+
+		// Allocate buffer to receive audio
+		var bufferList = AudioBufferList(
+			mNumberBuffers: 1,
+			mBuffers: AudioBuffer(
+				mNumberChannels: 1,
+				mDataByteSize: inNumberFrames * 2, // 16-bit = 2 bytes per frame
+				mData: nil
+			)
+		)
+
+		// Pull audio from the AudioUnit (echo-cancelled audio!)
+		let status = AudioUnitRender(audioUnit,
+		                             ioActionFlags,
+		                             inTimeStamp,
+		                             1, // input bus
+		                             inNumberFrames,
+		                             &bufferList)
+
+		guard status == noErr, let data = bufferList.mBuffers.mData else {
+			return status
+		}
+
+		// Convert raw bytes to Data and send to API
+		let audioData = Data(bytes: data, count: Int(bufferList.mBuffers.mDataByteSize))
+
+		Task {
+			try await self.send(audioDelta: audioData)
+		}
+
+		return noErr
+	}
+
+	// Handle audio output to speaker (for echo cancellation reference)
+	private func handleAudioOutput(ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+	                                inTimeStamp: UnsafePointer<AudioTimeStamp>,
+	                                inBusNumber: UInt32,
+	                                inNumberFrames: UInt32,
+	                                ioData: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
+		guard let ioData = ioData else { return noErr }
+
+		let bufferPointer = UnsafeMutableAudioBufferListPointer(ioData)
+
+		playbackQueueLock.lock()
+		defer { playbackQueueLock.unlock() }
+
+		// Zero out the buffer first
+		for buffer in bufferPointer {
+			if let data = buffer.mData {
+				memset(data, 0, Int(buffer.mDataByteSize))
+			}
+		}
+
+		// Get or set current buffer
+		if currentPlaybackBuffer == nil {
+			guard !playbackQueue.isEmpty else { return noErr }
+			currentPlaybackBuffer = playbackQueue.removeFirst().buffer
+			currentPlaybackPosition = 0
+		}
+
+		guard let sourceBuffer = currentPlaybackBuffer,
+		      let sourceData = sourceBuffer.int16ChannelData?[0] else {
+			return noErr
+		}
+
+		let framesToCopy = min(Int(inNumberFrames), Int(sourceBuffer.frameLength) - currentPlaybackPosition)
+
+		for var buffer in bufferPointer {
+			guard let destData = buffer.mData?.bindMemory(to: Int16.self, capacity: Int(inNumberFrames)) else {
+				continue
+			}
+
+			// Copy audio data
+			for i in 0..<framesToCopy {
+				destData[i] = sourceData[currentPlaybackPosition + i]
+			}
+
+			buffer.mDataByteSize = UInt32(framesToCopy * 2) // 16-bit = 2 bytes
+		}
+
+		currentPlaybackPosition += framesToCopy
+
+		// If we've played the entire buffer, move to next or clear
+		if currentPlaybackPosition >= sourceBuffer.frameLength {
+			queuedSamples.popFirst()
+
+			if !playbackQueue.isEmpty {
+				currentPlaybackBuffer = playbackQueue.removeFirst().buffer
+				currentPlaybackPosition = 0
+			} else {
+				currentPlaybackBuffer = nil
+				currentPlaybackPosition = 0
+			}
+		}
+
+		return noErr
+	}
+#endif
 
 	private func processAudioBufferFromUser(buffer: AVAudioPCMBuffer) {
 		let ratio = desiredFormat.sampleRate / buffer.format.sampleRate
@@ -658,4 +930,57 @@ extension Conversation {
 			self?._keepIsPlayingPropertyUpdated()
 		}
 	}
+}
+
+enum AudioError: Error {
+  case componentNotFound
+  case audioUnitCreationFailed(OSStatus)
+  case audioUnitPropertySetFailed(OSStatus)
+  case audioUnitInitializationFailed(OSStatus)
+  case audioSessionError(Error)
+  case invalidAudioFormat
+  case bufferAllocationFailed
+  case audioUnitStartFailed(OSStatus)
+  case audioUnitStopFailed(OSStatus)
+  
+  var localizedDescription: String {
+    switch self {
+    case .componentNotFound:
+      return "Audio component not found"
+    case .audioUnitCreationFailed(let status):
+      return "Failed to create audio unit: \(fourCharCode(status))"
+    case .audioUnitPropertySetFailed(let status):
+      return "Failed to set audio unit property: \(fourCharCode(status))"
+    case .audioUnitInitializationFailed(let status):
+      return "Failed to initialize audio unit: \(fourCharCode(status))"
+    case .audioSessionError(let error):
+      return "Audio session error: \(error.localizedDescription)"
+    case .invalidAudioFormat:
+      return "Invalid audio format"
+    case .bufferAllocationFailed:
+      return "Failed to allocate audio buffer"
+    case .audioUnitStartFailed(let status):
+      return "Failed to start audio unit: \(fourCharCode(status))"
+    case .audioUnitStopFailed(let status):
+      return "Failed to stop audio unit: \(fourCharCode(status))"
+    }
+  }
+  
+  private func fourCharCode(_ code: OSStatus) -> String {
+    let chars = [
+      UInt8((code >> 24) & 0xFF),
+      UInt8((code >> 16) & 0xFF),
+      UInt8((code >> 8) & 0xFF),
+      UInt8(code & 0xFF)
+    ]
+    return String(bytes: chars, encoding: .ascii) ?? "\(code)"
+  }
+}
+
+extension OSStatus {
+  func checkError() throws {
+    guard self == noErr else {
+      throw AudioError.audioUnitCreationFailed(self)
+    }
+  }
 }

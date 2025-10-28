@@ -2,10 +2,13 @@
   "permissions": {
     "allow": [
       "Bash(swift --version)",
-      "Bash(swift build)",
-      "WebFetch(domain:platform.openai.com)",
+      "Bash(swift build:*)",
+      "Bash(swift package:*)",
+      "Bash(xcodebuild:*)",
+      "Bash(xcrun:*)",
+      "mcp__context7__get-library-docs",
       "mcp__context7__resolve-library-id",
-      "mcp__context7__get-library-docs"
+      "WebFetch(domain:platform.openai.com)"
     ],
     "deny": [],
     "ask": []
